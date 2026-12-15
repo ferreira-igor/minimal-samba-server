@@ -1,6 +1,7 @@
 services:
   samba:
-    build: .
+    image: ghcr.io/ferreira-igor/minimal-samba-server:main
+    container_name: minimal-samba-server
     restart: unless-stopped
     ports:
       - 445:445

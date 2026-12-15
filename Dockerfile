@@ -15,18 +15,19 @@ RUN apt-get update && \
         samba \
         samba-common-bin \
         tini \
-        bash \
-        grep \
-        coreutils && \
+        acl && \
     rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /var/log/samba
 
-COPY smb.conf /etc/samba/smb.conf
+COPY smb.conf /etc/samba/smb.conf.template
 COPY entrypoint.sh /entrypoint.sh
 
 RUN chmod +x /entrypoint.sh
 
 EXPOSE 445/tcp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/445'
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
