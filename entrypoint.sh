@@ -3,8 +3,8 @@ set -euo pipefail
 
 echo ">> Initializing Samba container..."
 
-if [[ -z "${USER_NAME_0:-}" || -z "${USER_PASS_0:-}" ]]; then
-  echo "ERROR: USER_NAME_0 and USER_PASS_0 are mandatory."
+if [[ -z "${USER_NAME_0:-}" || ( -z "${USER_PASS_0:-}" && -z "${USER_PASS_0_FILE:-}" ) ]]; then
+  echo "ERROR: USER_NAME_0 and USER_PASS_0 (or USER_PASS_0_FILE) are mandatory."
   exit 1
 fi
 
@@ -13,10 +13,16 @@ if [[ -z "${SHARE_WORKGROUP:-}" ]]; then
   exit 1
 fi
 
-sed -i "s/WORKGROUP_REPLACE/${SHARE_WORKGROUP}/g" /etc/samba/smb.conf
+if [[ ! "${SHARE_WORKGROUP}" =~ ^[A-Za-z0-9_-]{1,15}$ ]]; then
+  echo "ERROR: SHARE_WORKGROUP must be 1-15 characters: letters, digits, '-' or '_'."
+  exit 1
+fi
 
-HOSTNAME_VALUE=$(hostname | tr '[:lower:]' '[:upper:]')
-sed -i "s/HOSTNAME_REPLACE/${HOSTNAME_VALUE}/g" /etc/samba/smb.conf
+# Always render from the pristine template so restarts are idempotent
+cp /etc/samba/smb.conf.template /etc/samba/smb.conf
+
+HOSTNAME_VALUE=$(hostname | tr '[:lower:]' '[:upper:]' | cut -c1-15)
+sed -i "s/WORKGROUP_REPLACE/${SHARE_WORKGROUP}/g; s/HOSTNAME_REPLACE/${HOSTNAME_VALUE}/g" /etc/samba/smb.conf
 
 create_user () {
   local IDX="$1"
@@ -24,14 +30,25 @@ create_user () {
   local USER_VAR="USER_NAME_${IDX}"
   local PASS_VAR="USER_PASS_${IDX}"
 
+  local FILE_VAR="USER_PASS_${IDX}_FILE"
+
   local USERNAME="${!USER_VAR:-}"
   local PASSWORD="${!PASS_VAR:-}"
+
+  if [[ -z "$PASSWORD" && -n "${!FILE_VAR:-}" ]]; then
+    PASSWORD="$(< "${!FILE_VAR}")"
+  fi
 
   if [[ -z "$USERNAME" || -z "$PASSWORD" ]]; then
     return
   fi
 
-  local USER_UID=$((1000 + IDX))
+  if [[ ! "$USERNAME" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "ERROR: invalid user name '${USERNAME}' (USER_NAME_${IDX})."
+    exit 1
+  fi
+
+  local USER_UID=$((1000 + 10#${IDX}))
   local USER_GID=$((1000 + IDX))
 
   echo ">> Creating user ${USERNAME} (UID=${USER_UID}, GID=${USER_GID})"
@@ -53,26 +70,26 @@ create_user () {
 
   mkdir -p "${HOME_DIR}"
 
-  if command -v setfacl >/dev/null 2>&1; then
-    setfacl -Rb "${HOME_DIR}" 2>/dev/null || true
-  fi
+  setfacl -Rb "${HOME_DIR}" 2>/dev/null || true
 
-  if find "${HOME_DIR}" ! -user "${USERNAME}" -print -quit | read; then
-    chown -R "${USER_UID}:${USER_GID}" "${HOME_DIR}"
+  if [[ -n "$(find "${HOME_DIR}" ! -user "${USERNAME}" -print -quit)" ]]; then
+    chown -R "${USERNAME}:${USERNAME}" "${HOME_DIR}"
   fi
 
   find "${HOME_DIR}" -type d ! -perm 700 -exec chmod 700 {} \;
   find "${HOME_DIR}" -type f ! -perm 600 -exec chmod 600 {} \;
 
-  (echo "$PASSWORD"; echo "$PASSWORD") | smbpasswd -a -s "$USERNAME" 2>/dev/null || \
-  (echo "$PASSWORD"; echo "$PASSWORD") | smbpasswd -s "$USERNAME"
+  printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" | smbpasswd -a -s "$USERNAME"
   smbpasswd -e "${USERNAME}"
 }
 
 while IFS= read -r USER_VAR; do
   IDX="${USER_VAR#USER_NAME_}"
+  [[ "$IDX" =~ ^[0-9]+$ ]] || continue
   create_user "$IDX"
 done < <(compgen -A variable USER_NAME_ | sort -V)
+
+testparm -s >/dev/null
 
 echo ">> Starting Samba..."
 exec smbd --foreground --no-process-group --debug-stdout
